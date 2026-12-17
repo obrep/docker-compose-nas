@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Make Radarr imports play directly on TVs without DTS support (e.g. LG).
+"""Make Radarr imports play directly on TVs without DTS support (e.g. LG), without transcoding.
 
 For every movie file Radarr imported since CONVERT_SINCE:
   * DTS audio tracks (DTS, DTS-HD MA, DTS:X, ...) are re-encoded to E-AC-3 (DD+);
     video and every other stream are copied untouched.
+  * Image subtitles (PGS/VobSub, from discs) are dropped: Plex can only burn them
+    into the picture, which means re-encoding the whole video. Text replacements
+    come from Bazarr. Set STRIP_IMAGE_SUBS=0 to keep them.
   * Text subtitles (SRT/ASS/WebVTT) are extracted next to the movie as sidecar
     .srt files, so the TV renders them itself instead of Plex burning them in.
 
@@ -34,9 +37,11 @@ CONVERT_SINCE = os.environ.get("CONVERT_SINCE", "")
 POLL_SECONDS = int(os.environ.get("POLL_MINUTES", "5")) * 60
 WORK_DIR = os.environ.get("WORK_DIR", "/data/.dts-converter")
 DRY_RUN = os.environ.get("DRY_RUN", "") == "1"
+STRIP_IMAGE_SUBS = os.environ.get("STRIP_IMAGE_SUBS", "1") != "0"
 MAX_ATTEMPTS = 2
 
 TEXT_SUBS = {"subrip", "ass", "ssa", "webvtt", "mov_text", "text"}
+IMAGE_SUBS = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"}
 STATE_FILE = os.path.join(WORK_DIR, "state.json")
 
 log = logging.getLogger("dts-converter")
@@ -59,6 +64,12 @@ def streams_of(info, kind):
 
 def has_dts(info):
     return any(s.get("codec_name") == "dts" for s in streams_of(info, "audio"))
+
+
+def image_subs(info):
+    if not STRIP_IMAGE_SUBS:
+        return []
+    return [s for s in streams_of(info, "subtitle") if s.get("codec_name") in IMAGE_SUBS]
 
 
 def sidecar_name(movie_path, sub, used):
@@ -115,8 +126,9 @@ def run_ffmpeg(args):
     subprocess.run(cmd, check=True)
 
 
-def convert_audio(path, info):
-    """Write a DTS-free copy to WORK_DIR, verify it, then atomically replace the original."""
+def remux(path, info):
+    """Write a copy without DTS audio and image subtitles to WORK_DIR, verify it, then
+    atomically replace the original."""
     os.makedirs(WORK_DIR, exist_ok=True)
     src_stat = os.stat(path)
     need = src_stat.st_size * 1.05 + 20 * 1024**3
@@ -124,23 +136,30 @@ def convert_audio(path, info):
     if free < need:
         raise RuntimeError(f"not enough free space ({free / 1e9:.0f} GB free, need {need / 1e9:.0f} GB)")
 
+    drop = {s["index"] for s in image_subs(info)}
+    keep_subs = [s for s in streams_of(info, "subtitle") if s["index"] not in drop]
+    sub_maps = [arg for s in keep_subs for arg in ("-map", f"0:{s['index']}")]
     tmp = os.path.join(WORK_DIR, "converting.mkv")
     started = time.monotonic()
     try:
         run_ffmpeg([
             "-i", path,
-            "-map", "0:v", "-map", "0:a", "-map", "0:s?", "-map", "0:t?",
+            "-map", "0:v", "-map", "0:a", *sub_maps, "-map", "0:t?",
             "-map_metadata", "0", "-map_chapters", "0",
             "-c", "copy", *audio_args(info),
             "-max_muxing_queue_size", "4096",
             tmp,
         ])
         out = probe(tmp)
-        for kind in ("video", "audio", "subtitle"):
-            if len(streams_of(out, kind)) != len(streams_of(info, kind)):
-                raise RuntimeError(f"{kind} stream count changed")
+        expected = {"video": len(streams_of(info, "video")), "audio": len(streams_of(info, "audio")),
+                    "subtitle": len(keep_subs)}
+        for kind, n in expected.items():
+            if len(streams_of(out, kind)) != n:
+                raise RuntimeError(f"{kind} stream count {len(streams_of(out, kind))}, expected {n}")
         if has_dts(out):
             raise RuntimeError("output still contains DTS")
+        if drop and any(s.get("codec_name") in IMAGE_SUBS for s in streams_of(out, "subtitle")):
+            raise RuntimeError("output still contains image subtitles")
         d_in, d_out = float(info["format"]["duration"]), float(out["format"]["duration"])
         if abs(d_in - d_out) > 2:
             raise RuntimeError(f"duration changed: {d_in:.1f}s -> {d_out:.1f}s")
@@ -152,7 +171,8 @@ def convert_audio(path, info):
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
-    log.info("converted audio in %.0f min: %s", (time.monotonic() - started) / 60, path)
+    log.info("remuxed in %.0f min (dts=%s, image subs dropped=%d): %s",
+             (time.monotonic() - started) / 60, has_dts(info), len(drop), path)
 
 
 def extract_subs(path, todo):
@@ -164,14 +184,15 @@ def extract_subs(path, todo):
 def process_file(path):
     """Returns True when the file was changed."""
     info = probe(path)
-    dts, subs = has_dts(info), missing_sidecars(path, info)
-    if not dts and not subs:
+    dts, images, subs = has_dts(info), image_subs(info), missing_sidecars(path, info)
+    if not (dts or images or subs):
         return False
-    log.info("%s: dts=%s, sidecars to extract=%d%s", path, dts, len(subs), " (dry run)" if DRY_RUN else "")
+    log.info("%s: dts=%s, image subs to drop=%d, sidecars to extract=%d%s",
+             path, dts, len(images), len(subs), " (dry run)" if DRY_RUN else "")
     if DRY_RUN:
         return False
-    if dts:
-        convert_audio(path, info)
+    if dts or images:
+        remux(path, info)
     if subs:
         extract_subs(path, subs)
     return True
@@ -209,15 +230,16 @@ def plex_refresh(folder):
 
 
 def candidates(since):
-    """Movie files imported since `since` that Radarr reports with DTS audio or text subtitles."""
+    """Movie files imported since `since` that Radarr reports with DTS audio or text/image subtitles."""
     for movie in radarr("GET", "movie"):
         mf = movie.get("movieFile")
         if not mf or mf.get("dateAdded", "") < since:
             continue
         mi = mf.get("mediaInfo") or {}
         codecs = [mi.get("audioCodec") or ""] + [a.get("codec") or "" for a in mi.get("audioStreams") or []]
-        text_subs = any(s.get("format") in TEXT_SUBS for s in mi.get("subtitleStreams") or [])
-        if any("DTS" in c for c in codecs) or text_subs:
+        sub_formats = {s.get("format") for s in mi.get("subtitleStreams") or []}
+        subs = sub_formats & TEXT_SUBS or (STRIP_IMAGE_SUBS and sub_formats & IMAGE_SUBS)
+        if any("DTS" in c for c in codecs) or subs:
             yield movie["id"], os.path.join(movie["path"], mf["relativePath"])
 
 
@@ -247,6 +269,8 @@ def poll_once(state):
             continue
         try:
             changed = process_file(path)
+            if DRY_RUN:
+                continue  # don't mark as done, or the real run would skip it
             state[key] = {"done": True}
             if changed:
                 radarr("POST", "command", {"name": "RescanMovie", "movieId": movie_id})

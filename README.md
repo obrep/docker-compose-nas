@@ -249,15 +249,20 @@ plays with no sound. Embedded subtitles can also make Plex burn them into the pi
 whole 4K video, and the NAS can't keep up with that.
 
 `dts-converter` (in `dts-converter/`) polls Radarr every 5 minutes. For each movie file imported on or after
-`DTS_CONVERT_SINCE`, it does two things:
+`DTS_CONVERT_SINCE`, it does the following:
 
 - **Audio:** every DTS track (DTS, DTS-ES, DTS-HD HRA, DTS-HD MA, DTS:X) is re-encoded to E-AC-3 (DD+), at 1024 kbps for
   5.1 and 256 kbps for stereo, downmixing 7.1 to 5.1. Video, chapters and all other tracks are copied untouched. The
   output is written to `${DATA_ROOT}/.dts-converter/`, checked (same stream counts, same duration, no DTS left), and only
   then moved over the original.
-- **Subtitles:** text subtitles (SRT/ASS/WebVTT) are extracted next to the movie as `Movie.<lang>[.forced|.sdh].srt`,
-  so the TV draws them itself instead of Plex burning them in. Image subtitles (PGS, from Blu-ray discs) are always
-  burned in, so avoid picking them on 4K files.
+- **Text subtitles** (SRT/ASS/WebVTT) are extracted next to the movie as `Movie.<lang>[.forced|.sdh].srt`,
+  so the TV draws them itself instead of Plex burning them in.
+- **Image subtitles** (PGS from Blu-rays, VobSub from DVDs) are removed in the same pass. Plex can't send them to the
+  TV, so picking one makes it burn them into the picture, which means re-encoding the whole video. Bazarr downloads
+  text subtitles to replace them. Set `STRIP_IMAGE_SUBS=0` on the service to keep them.
+
+The remux only happens when there is DTS audio or an image subtitle to remove; files with only text subtitles just get
+their sidecars. In a dry run (`DRY_RUN=1`) nothing is written, and files are not marked as done in `state.json`.
 
 After a change, it asks Radarr to rescan the movie and Plex to refresh the folder. Results and failures are kept in
 `${DATA_ROOT}/.dts-converter/state.json`; a failing file is retried once, then skipped. A 34 GB 4K Remux takes about
