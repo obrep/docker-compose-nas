@@ -177,7 +177,13 @@ def remux(path, info):
 
 def extract_subs(path, todo):
     for sub, target in todo:
-        run_ffmpeg(["-i", path, "-map", f"0:{sub['index']}", "-c:s", "srt", target])
+        tmp = target + ".part"
+        try:
+            run_ffmpeg(["-i", path, "-map", f"0:{sub['index']}", "-c:s", "srt", "-f", "srt", tmp])
+            os.replace(tmp, target)  # never leave a half-written sidecar behind
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
         log.info("extracted subtitle %s", os.path.basename(target))
 
 
@@ -193,6 +199,8 @@ def process_file(path):
         return False
     if dts or images:
         remux(path, info)
+        # dropping streams renumbers the rest, so take subtitle indices from the new file
+        subs = missing_sidecars(path, probe(path))
     if subs:
         extract_subs(path, subs)
     return True
