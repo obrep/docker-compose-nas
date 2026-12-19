@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""Make Radarr imports play directly on TVs without DTS support (e.g. LG), without transcoding.
+"""Make Radarr and Sonarr imports play directly on TVs without DTS support (e.g. LG), without transcoding.
 
-For every movie file Radarr imported since CONVERT_SINCE:
+For every movie/episode file Radarr or Sonarr imported since CONVERT_SINCE:
   * DTS audio tracks (DTS, DTS-HD MA, DTS:X, ...) are re-encoded to E-AC-3 (DD+);
     video and every other stream are copied untouched.
   * Image subtitles (PGS/VobSub, from discs) are dropped: Plex can only burn them
     into the picture, which means re-encoding the whole video. Text replacements
     come from Bazarr. Set STRIP_IMAGE_SUBS=0 to keep them.
-  * Text subtitles (SRT/ASS/WebVTT) are extracted next to the movie as sidecar
-    .srt files, so the TV renders them itself instead of Plex burning them in.
+  * Text subtitles (SRT/ASS/WebVTT) in SIDECAR_LANGS (default eng,pol) are extracted
+    next to the video as sidecar .srt files, so the TV renders them itself instead of
+    Plex burning them in.
 
 The original file is replaced atomically only after the output has been checked.
-Afterwards Radarr rescans the movie and Plex refreshes the folder.
+Afterwards Radarr/Sonarr rescan the item and Plex refreshes the folder.
 
 Usage:
-  convert.py            poll Radarr forever (container default)
+  convert.py            poll Radarr and Sonarr forever (container default)
   convert.py once PATH  process a single file, no Radarr/Plex calls
 """
 import datetime
@@ -31,6 +32,8 @@ import xml.etree.ElementTree as ET
 
 RADARR_URL = os.environ.get("RADARR_URL", "http://radarr:7878/radarr").rstrip("/")
 RADARR_API_KEY = os.environ.get("RADARR_API_KEY", "")
+SONARR_URL = os.environ.get("SONARR_URL", "http://sonarr:8989/sonarr").rstrip("/")
+SONARR_API_KEY = os.environ.get("SONARR_API_KEY", "")
 PLEX_URL = os.environ.get("PLEX_URL", "").rstrip("/")
 PLEX_TOKEN = os.environ.get("PLEX_TOKEN", "")
 CONVERT_SINCE = os.environ.get("CONVERT_SINCE", "")
@@ -38,6 +41,8 @@ POLL_SECONDS = int(os.environ.get("POLL_MINUTES", "5")) * 60
 WORK_DIR = os.environ.get("WORK_DIR", "/data/.dts-converter")
 DRY_RUN = os.environ.get("DRY_RUN", "") == "1"
 STRIP_IMAGE_SUBS = os.environ.get("STRIP_IMAGE_SUBS", "1") != "0"
+# only these subtitle languages get a sidecar .srt (empty = all); others stay embedded
+SIDECAR_LANGS = {l.strip() for l in os.environ.get("SIDECAR_LANGS", "eng,pol").split(",") if l.strip()}
 MAX_ATTEMPTS = 2
 
 TEXT_SUBS = {"subrip", "ass", "ssa", "webvtt", "mov_text", "text"}
@@ -96,6 +101,8 @@ def missing_sidecars(path, info):
     used, todo = set(), []
     for sub in streams_of(info, "subtitle"):
         if sub.get("codec_name") not in TEXT_SUBS:
+            continue
+        if SIDECAR_LANGS and sub.get("tags", {}).get("language", "und") not in SIDECAR_LANGS:
             continue
         target = sidecar_name(path, sub, used)
         if not os.path.exists(target):
@@ -176,15 +183,20 @@ def remux(path, info):
 
 
 def extract_subs(path, todo):
+    """Write all sidecars in one read of the file, via .part files so an interrupted run
+    never leaves a half-written sidecar behind."""
+    args = ["-i", path]
     for sub, target in todo:
-        tmp = target + ".part"
-        try:
-            run_ffmpeg(["-i", path, "-map", f"0:{sub['index']}", "-c:s", "srt", "-f", "srt", tmp])
-            os.replace(tmp, target)  # never leave a half-written sidecar behind
-        finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        log.info("extracted subtitle %s", os.path.basename(target))
+        args += ["-map", f"0:{sub['index']}", "-c:s", "srt", "-f", "srt", target + ".part"]
+    try:
+        run_ffmpeg(args)
+        for _, target in todo:
+            os.replace(target + ".part", target)
+            log.info("extracted subtitle %s", os.path.basename(target))
+    finally:
+        for _, target in todo:
+            if os.path.exists(target + ".part"):
+                os.remove(target + ".part")
 
 
 def process_file(path):
@@ -223,6 +235,11 @@ def radarr(method, path, body=None):
     return json.loads(raw) if raw else None
 
 
+def sonarr(method, path, body=None):
+    raw = http(method, f"{SONARR_URL}/api/v3/{path}", {"X-Api-Key": SONARR_API_KEY}, body)
+    return json.loads(raw) if raw else None
+
+
 def plex_refresh(folder):
     if not (PLEX_URL and PLEX_TOKEN):
         return
@@ -237,7 +254,7 @@ def plex_refresh(folder):
                 return
 
 
-def candidates(since):
+def movie_candidates(since):
     """Movie files imported since `since` that Radarr reports with DTS audio or text/image subtitles."""
     for movie in radarr("GET", "movie"):
         mf = movie.get("movieFile")
@@ -248,7 +265,28 @@ def candidates(since):
         sub_formats = {s.get("format") for s in mi.get("subtitleStreams") or []}
         subs = sub_formats & TEXT_SUBS or (STRIP_IMAGE_SUBS and sub_formats & IMAGE_SUBS)
         if any("DTS" in c for c in codecs) or subs:
-            yield movie["id"], os.path.join(movie["path"], mf["relativePath"])
+            rescan = {"name": "RescanMovie", "movieId": movie["id"]}
+            yield mf["dateAdded"], os.path.join(movie["path"], mf["relativePath"]), radarr, rescan
+
+
+def episode_candidates(since):
+    """Episode files imported since `since`. Sonarr doesn't report per-track codecs, so every file
+    is probed once; the result is remembered in the state file."""
+    if not SONARR_API_KEY:
+        return
+    for series in sonarr("GET", "series"):
+        if not series.get("statistics", {}).get("episodeFileCount"):
+            continue
+        rescan = {"name": "RescanSeries", "seriesId": series["id"]}
+        for ef in sonarr("GET", f"episodefile?seriesId={series['id']}"):
+            if ef.get("dateAdded", "") >= since:
+                yield ef["dateAdded"], ef["path"], sonarr, rescan
+
+
+def candidates(since):
+    """Newest first, so fresh imports are handled before an old-library backfill."""
+    found = list(movie_candidates(since)) + list(episode_candidates(since))
+    return sorted(found, key=lambda c: c[0], reverse=True)
 
 
 def load_state():
@@ -267,7 +305,9 @@ def save_state(state):
 
 
 def poll_once(state):
-    for movie_id, path in candidates(CONVERT_SINCE):
+    """Returns True after changing a file, so the caller re-polls at once and new imports
+    don't wait behind a long backfill."""
+    for _, path, arr, rescan in candidates(CONVERT_SINCE):
         if not os.path.exists(path):
             continue
         st = os.stat(path)
@@ -281,14 +321,17 @@ def poll_once(state):
                 continue  # don't mark as done, or the real run would skip it
             state[key] = {"done": True}
             if changed:
-                radarr("POST", "command", {"name": "RescanMovie", "movieId": movie_id})
+                save_state(state)
+                arr("POST", "command", rescan)
                 plex_refresh(os.path.dirname(path))
+                return True
         except Exception as exc:  # keep polling other files
             entry["attempts"] = entry.get("attempts", 0) + 1
             entry["error"] = str(exc)
             state[key] = entry
             log.error("failed (%d/%d) %s: %s", entry["attempts"], MAX_ATTEMPTS, path, exc)
         save_state(state)
+    return False
 
 
 def main():
@@ -299,11 +342,13 @@ def main():
     if not (RADARR_API_KEY and CONVERT_SINCE):
         sys.exit("RADARR_API_KEY and CONVERT_SINCE must be set")
     datetime.date.fromisoformat(CONVERT_SINCE[:10])  # fail fast on a bad date
-    log.info("watching Radarr imports since %s, every %ds%s", CONVERT_SINCE, POLL_SECONDS, " (dry run)" if DRY_RUN else "")
+    log.info("watching Radarr%s imports since %s, every %ds%s", " and Sonarr" if SONARR_API_KEY else "",
+             CONVERT_SINCE, POLL_SECONDS, " (dry run)" if DRY_RUN else "")
     state = load_state()
     while True:
         try:
-            poll_once(state)
+            if poll_once(state):
+                continue
         except Exception as exc:
             log.error("poll failed: %s", exc)
         time.sleep(POLL_SECONDS)
