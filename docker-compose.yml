@@ -554,7 +554,10 @@ services:
       - OAUTHLIB_RELAX_TOKEN_SCOPE=1
     volumes:
       - ${CONFIG_ROOT:-.}/calibre-web:/config
-      - ${DATA_ROOT}/books:/books
+      - ${BOOKS_ROOT}:/books
+    ports:
+      # Plain-HTTP OPDS on the LAN for e-readers that can't use the HTTPS/Traefik URL
+      - "8083:8083"
     restart: unless-stopped
     labels:
       - traefik.enable=true

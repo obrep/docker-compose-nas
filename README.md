@@ -158,6 +158,7 @@ If you want to show Jellyfin information in the homepage, create it in Jellyfin 
 | `HOMEPAGE_VAR_WEATHER_LAT`     | Homepage weather city latitude                                                                                                                                                                         |                                                  |
 | `HOMEPAGE_VAR_WEATHER_LONG`    | Homepage weather city longitude                                                                                                                                                                        |                                                  |
 | `HOMEPAGE_VAR_WEATHER_UNIT`    | Homepage weather unit, either `metric` or `imperial`                                                                                                                                                   | `metric`                                         |
+| `BOOKS_ROOT`                   | Optional - Calibre library folder mounted into Calibre-Web as `/books`                                                                                                                                  | `/volume1/books`                                 |
 | `CALIBRE_USERNAME`             | Optional - Calibre-Web username to show details in the homepage, if enabled                                                                                                                            | `admin`                                          |
 | `CALIBRE_PASSWORD`             | Optional - Calibre-Web password to show details in the homepage, if enabled                                                                                                                            | `admin123`                                       |
 | `SEERR_HOSTNAME`          | Seerr hostname used                                                                                                                                                                               |                                                  |
@@ -556,6 +557,13 @@ If you do not have a Calibre database, download a sample from: https://github.co
 and place it in `${DATA_ROOT}/books`.
 
 On the initial setup screen, enter `/books` as your calibre library location.
+
+The library lives in `${BOOKS_ROOT}` (here a dedicated `books` shared folder, kept out of `DATA_ROOT`, which holds movies and TV).
+Calibre-Web is the only writer: don't open the same library in desktop Calibre over SMB while Calibre-Web is running (SQLite over network shares corrupts).
+
+Besides `/calibre` via Traefik, port 8083 is published on the host so e-readers that can't do HTTPS through the proxy
+can use OPDS directly on the LAN: `http://<nas-lan-ip>:8083/opds` (HTTP Basic auth with a Calibre-Web user).
+Send-to-Kindle: set SMTP in Admin → Edit Email Server Settings and your Kindle address in your user profile; it sends the stored EPUB as-is.
 
 **Default admin login:** Username: `admin` Password: `admin123`.
 
